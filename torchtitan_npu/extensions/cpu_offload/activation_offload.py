@@ -3,7 +3,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Layer-boundary and selective-cache activation offload for eager checkpointing.
+"""Layer-boundary and selective-cache activation offload for eager and compiled checkpointing.
 
 The scheduler owns only logical activation tokens. NovaSwap owns the CPU
 buffer, transfer streams, events and storage release. Candidate tensors are
@@ -17,7 +17,7 @@ import inspect
 import logging
 import weakref
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import partial
 from types import MethodType
@@ -33,9 +33,15 @@ from torch.utils.checkpoint import checkpoint
 from torchtitan_npu.extensions.novaswap import swap_api
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(slots=True)
+class _ResidentTensor:
+    tensor: Tensor
+    version: int
 
 
 @dataclass(slots=True)
@@ -60,18 +66,36 @@ class _ActivationGroup:
     inside_block: bool = False
     restore_started: bool = False
     selected_index: int = -1
+    excluded_ptrs: set[int] = field(default_factory=set)
 
 
 class ActivationBoundaryOffload:
     """Coordinate one activation-offload instance per trainer."""
 
-    def __init__(self, *, min_tensor_bytes: int = 1 << 20, selective: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        min_tensor_bytes: int = 1 << 20,
+        selective: bool = False,
+        compiled: bool = False,
+        prefetch_depth: int | None = None,
+        skip_last_layers: int = 2,
+    ) -> None:
+        resolved_prefetch_depth = (2 if compiled else 1) if prefetch_depth is None else prefetch_depth
         if min_tensor_bytes < 0:
             raise ValueError("min_tensor_bytes must be non-negative")
-        if selective and "respect_saved_tensors_hooks" not in inspect.signature(checkpoint).parameters:
+        if resolved_prefetch_depth < 1:
+            raise ValueError(f"prefetch_depth must be >= 1, got {resolved_prefetch_depth}")
+        if skip_last_layers < 0:
+            raise ValueError(f"skip_last_layers must be >= 0, got {skip_last_layers}")
+        if not compiled and selective and "respect_saved_tensors_hooks" not in inspect.signature(checkpoint).parameters:
             raise ValueError("Selective activation offload requires checkpoint(respect_saved_tensors_hooks=...)")
         self.selective = selective
+        self.compiled = compiled
         self.min_tensor_bytes = min_tensor_bytes
+        self._prefetch_depth = resolved_prefetch_depth
+        self._skip_last_layers = skip_last_layers
+        self._patched_compiled: list[tuple[torch.nn.Module, Any]] = []
         self._generation = 0
         self._group_counter = 0
         self._active_group: _ActivationGroup | None = None
@@ -131,10 +155,140 @@ class ActivationBoundaryOffload:
                 if getattr(module, "_activation_boundary_offload", False):
                     delattr(module, "_activation_boundary_offload")
             self._patched_forwards.clear()
+            for module, orig_compiled in reversed(self._patched_compiled):
+                module._compiled_call_impl = orig_compiled
+                if getattr(module, "_activation_boundary_offload", False):
+                    delattr(module, "_activation_boundary_offload")
+            self._patched_compiled.clear()
             self._closed = True
+
+    @staticmethod
+    def _record_excluded_ptrs(
+        module: torch.nn.Module,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        excl: set[int],
+    ) -> None:
+        """Exclude parameters, buffers, and shared non-hidden inputs from offloading.
+
+        Assumes the primary layer hidden-state activation is passed as the first
+        positional argument ``args[0]``. When ``args`` is empty (keyword-only
+        invocation), ``kwargs`` are not excluded to avoid silently skipping the
+        primary activation.
+        """
+        for tensor in (*module.parameters(), *module.buffers()):
+            with suppress(RuntimeError, AttributeError):
+                excl.add(tensor.untyped_storage().data_ptr())
+        if not args:
+            return
+        for extra in (*args[1:], *kwargs.values()):
+            for value in tree_flatten(extra)[0]:
+                if isinstance(value, Tensor):
+                    with suppress(RuntimeError, AttributeError):
+                        excl.add(value.untyped_storage().data_ptr())
+
+    def _attach_backward_prefetch(self, out: Any) -> None:
+        """Trigger H2D prefetch of the topmost offloaded layers as soon as backward starts."""
+        if not self._groups:
+            return
+        first_tensor = next(
+            (v for v in tree_flatten(out)[0] if isinstance(v, Tensor) and v.requires_grad),
+            None,
+        )
+        if first_tensor is None:
+            return
+        groups_ref = self._groups
+        depth = self._prefetch_depth
+
+        def _start_prefetch(_grad: Tensor) -> None:
+            for offset in range(1, depth + 1):
+                idx = len(groups_ref) - offset
+                if idx >= 0:
+                    self._restore_group(groups_ref[idx], prefetch=True)
+
+        first_tensor.register_hook(_start_prefetch)
+
+    @staticmethod
+    def _collect_compiled_targets(model_parts: list[torch.nn.Module]) -> list[torch.nn.Module]:
+        targets: list[torch.nn.Module] = []
+        for model in model_parts:
+            for module in model.modules():
+                if isinstance(module, CheckpointWrapper) and callable(getattr(module, "_compiled_call_impl", None)):
+                    targets.append(module)
+        if targets:
+            return targets
+        for model in model_parts:
+            layers = getattr(model, "layers", None)
+            if isinstance(layers, torch.nn.ModuleDict):
+                for block in layers.values():
+                    if isinstance(block, torch.nn.Module) and callable(getattr(block, "_compiled_call_impl", None)):
+                        targets.append(block)
+        return targets
+
+    @classmethod
+    def has_compiled_targets(cls, model_parts: list[torch.nn.Module]) -> bool:
+        return bool(cls._collect_compiled_targets(model_parts))
+
+    def _install_compiled(self, model_parts: list[torch.nn.Module]) -> int:
+        targets = self._collect_compiled_targets(model_parts)
+        if not targets:
+            raise ValueError("compiled activation offload requires at least one compiled transformer block")
+        installed = 0
+        for layer_idx, module in enumerate(targets):
+            if getattr(module, "_activation_boundary_offload", False):
+                continue
+            orig_compiled: Callable[..., Any] | None = getattr(module, "_compiled_call_impl", None)
+            if orig_compiled is None:
+                continue
+            skip_offload = self._skip_last_layers > 0 and layer_idx >= len(targets) - self._skip_last_layers
+            is_last = layer_idx == len(targets) - 1
+
+            def wrapped_compiled_call(
+                *args: Any,
+                _orig: Callable[..., Any] = orig_compiled,
+                _module: torch.nn.Module = module,
+                _skip: bool = skip_offload,
+                _is_last: bool = is_last,
+                **kwargs: Any,
+            ) -> Any:
+                if not self._running:
+                    return _orig(*args, **kwargs)
+                if _skip:
+                    out = _orig(*args, **kwargs)
+                    if _is_last:
+                        self._attach_backward_prefetch(out)
+                    return out
+                group = self._begin_group()
+                self._record_excluded_ptrs(_module, args, kwargs, group.excluded_ptrs)
+                try:
+                    with saved_tensors_hooks(self.pack, self.unpack):
+                        output = _orig(*args, **kwargs)
+                except BaseException:
+                    self._discard_group(group)
+                    raise
+                self._finish_group(group, output)
+                if _is_last:
+                    self._attach_backward_prefetch(output)
+                return output
+
+            module._compiled_call_impl = wrapped_compiled_call
+            module._activation_boundary_offload = True  # type: ignore[attr-defined]
+            self._patched_compiled.append((module, orig_compiled))
+            installed += 1
+        logger.info(
+            "Installed compiled NovaSwap activation offload on %d layers "
+            "(skip_last=%d, prefetch_depth=%d, min_mb=%.1f)",
+            installed,
+            self._skip_last_layers,
+            self._prefetch_depth,
+            self.min_tensor_bytes / (1 << 20),
+        )
+        return installed
 
     def install(self, model_parts: list[torch.nn.Module]) -> int:
         """Install saved-tensor hooks on the model's checkpointed blocks."""
+        if self.compiled:
+            return self._install_compiled(model_parts)
         installed = 0
         for model in model_parts:
             for module in model.modules():
@@ -204,6 +358,7 @@ class ActivationBoundaryOffload:
             self._active_group = None
         for token in group.tokens:
             self._remove_token(token)
+        group.excluded_ptrs.clear()
 
     @staticmethod
     def _storage_key(tensor: Tensor) -> tuple[str, int, int]:
@@ -233,18 +388,48 @@ class ActivationBoundaryOffload:
             # queries. Treat them as ineligible instead of breaking training.
             return False
 
+    @staticmethod
+    def _is_offload_device(value: Tensor) -> bool:
+        return value.device.type == "npu"
+
+    @staticmethod
+    def _detach_preserving_version(value: Tensor) -> Tensor:
+        with torch._C._SetExcludeDispatchKeyGuard(torch._C.DispatchKey.ADInplaceOrView, False):
+            return value.detach()
+
+    @classmethod
+    def _pack_resident(cls, value: Any) -> Any:
+        if not isinstance(value, Tensor):
+            return value
+        try:
+            detached = cls._detach_preserving_version(value)
+            version = detached._version
+        except Exception:
+            return value
+        return _ResidentTensor(tensor=detached, version=version)
+
     def _candidate(self, value: Any) -> bool:
         reason = None
         if not isinstance(value, Tensor):
             reason = "not_tensor"
-        elif value.device.type != "npu":
+        elif not self._is_offload_device(value):
             reason = "not_npu"
-        elif not value.requires_grad and not (self._active_group and self._active_group.inside_block):
+        elif (
+            not self.compiled
+            and not value.requires_grad
+            and not (self._active_group and self._active_group.inside_block)
+        ):
             reason = "no_grad"
         elif value.numel() == 0 or value.numel() * value.element_size() < self.min_tensor_bytes:
             reason = "too_small"
         elif not self._has_compact_activation_storage(value):
             reason = "unsafe_storage_or_parameter"
+        elif (
+            self._active_group
+            and self._active_group.excluded_ptrs
+            and value.untyped_storage().data_ptr() in self._active_group.excluded_ptrs
+        ):
+            reason = "excluded_param_or_shared_input"
         if reason is not None:
             if self._generation == 1:
                 self._skips[reason] += 1
@@ -254,25 +439,31 @@ class ActivationBoundaryOffload:
     def pack(self, value: Any) -> Any:
         group = self._active_group
         if group is None or not self._candidate(value):
-            return value
+            return self._pack_resident(value)
 
-        tensor = value.detach()
+        tensor = self._detach_preserving_version(value)
         is_cache = group.inside_block
         if not is_cache:
             key = self._storage_key(tensor)
             for token in group.tokens:
                 if token.tensor is not None and self._storage_key(token.tensor) == key:
                     token.duplicate = True
-                    return tensor
+                    return self._pack_resident(value)
 
         name = f"activation.{id(self)}.{self._generation}.{group.index}.{len(group.tokens)}"
-        token = _ActivationToken(tensor=tensor, restored=None, name=name, group=group, sac=is_cache)
+        token = _ActivationToken(
+            tensor=tensor,
+            restored=None,
+            name=name,
+            group=group,
+            sac=is_cache,
+            version=tensor._version,
+        )
         if is_cache:
             # SAC's native version check only sees the packed object. Keep a
             # detached header sharing the original version counter, without
             # keeping the original storage alive after the copy.
-            with torch._C._SetExcludeDispatchKeyGuard(torch._C.DispatchKey.ADInplaceOrView, False):
-                counter = value.detach()
+            counter = self._detach_preserving_version(value)
             counter.data = value.new_empty(0)
             token.version_counter = counter
             token.version = counter._version
@@ -280,6 +471,12 @@ class ActivationBoundaryOffload:
         return token
 
     def unpack(self, value: Any) -> Any:
+        if isinstance(value, _ResidentTensor):
+            if value.tensor._version != value.version:
+                raise RuntimeError(
+                    "one of the variables needed for gradient computation has been modified by an inplace operation"
+                )
+            return value.tensor
         if not isinstance(value, _ActivationToken):
             return value
         token = value
@@ -288,8 +485,10 @@ class ActivationBoundaryOffload:
         if token.group.selected and not token.group.restore_started:
             token.group.restore_started = True
             self._restore_group(token.group, prefetch=False)
-            if token.group.selected_index > 0:
-                self._restore_group(self._groups[token.group.selected_index - 1], prefetch=True)
+            for offset in range(1, self._prefetch_depth + 1):
+                prev_idx = token.group.selected_index - offset
+                if prev_idx >= 0:
+                    self._restore_group(self._groups[prev_idx], prefetch=True)
         if token.state == "consumed":
             restored = token.restored() if token.restored is not None else None
             if restored is None:
@@ -301,7 +500,15 @@ class ActivationBoundaryOffload:
                 restored = token.restored() if token.restored is not None else None
                 if restored is None:
                     raise RuntimeError(f"Missing resident activation {token.name}")
+                if restored._version != token.version:
+                    raise RuntimeError(
+                        "one of the variables needed for gradient computation has been modified by an inplace operation"
+                    )
                 return restored
+            if tensor._version != token.version:
+                raise RuntimeError(
+                    "one of the variables needed for gradient computation has been modified by an inplace operation"
+                )
             token.restored = weakref.ref(tensor)
             token.tensor = None
             token.state = "consumed"
@@ -363,29 +570,39 @@ class ActivationBoundaryOffload:
         if self._active_group is not group:
             raise RuntimeError("activation checkpoint group is no longer active")
         self._active_group = None
-        boundary = [t for t in group.tokens if not t.sac and not t.duplicate]
-        selected = max(boundary, key=lambda t: t.tensor.numel(), default=None)
-        pending = []
-        for token in group.tokens:
-            tensor = token.tensor
-            if tensor is None:
-                continue
-            if not token.sac and (token is not selected or self._output_aliases(output, tensor)):
-                self._remove_token(token)
-                continue
-            pending.append(token)
+        if self.compiled:
+            pending = []
+            for token in group.tokens:
+                tensor = token.tensor
+                if tensor is None or token.duplicate or self._output_aliases(output, tensor):
+                    self._remove_token(token)
+                    continue
+                pending.append(token)
+        else:
+            boundary = [t for t in group.tokens if not t.sac and not t.duplicate]
+            selected = max(boundary, key=lambda t: t.tensor.numel(), default=None)
+            pending = []
+            for token in group.tokens:
+                tensor = token.tensor
+                if tensor is None:
+                    continue
+                if not token.sac and (token is not selected or self._output_aliases(output, tensor)):
+                    self._remove_token(token)
+                    continue
+                pending.append(token)
         if pending:
             names = [token.name for token in pending]
-            tensors = [token.tensor for token in pending]
-            assert all(tensor is not None for tensor in tensors)
-            if self.selective:
+            tensors: list[Tensor] = [t for t in (token.tensor for token in pending) if t is not None]
+            if len(tensors) != len(pending):
+                raise RuntimeError("Pending offload tokens must hold resident tensors.")
+            if self.selective or self.compiled:
                 swap_api.offload_snapshot_many(names, tensors)
             else:
                 # FullAC selects at most one boundary. Once registered, cleanup
                 # owns the name even if submitting the transfer fails.
                 token = pending[0]
                 try:
-                    swap_api.register_tensor(token.tensor, token.name)
+                    swap_api.register_tensor(tensors[0], token.name)
                 except ValueError:
                     self._remove_token(token)
                     return
@@ -393,8 +610,7 @@ class ActivationBoundaryOffload:
                 swap_api.offload_many(names)
             if self._generation == 1:
                 self._stats["d2h_batches"] += 1
-            for token in pending:
-                tensor = token.tensor
+            for token, tensor in zip(pending, tensors, strict=True):
                 token.tensor = None
                 self._live_names.add(token.name)
                 token.state = "offloaded"
@@ -403,10 +619,22 @@ class ActivationBoundaryOffload:
                     self._stats["d2h"] += 1
                     self._stats["sac_d2h"] += int(token.sac)
                     self._stats["bytes"] += tensor.numel() * tensor.element_size()
+            if self._generation == 1 and group.index == 0:
+                self._log_first_group_summary(tensors)
         group.tokens.clear()
+        group.excluded_ptrs.clear()
         if group.selected:
             group.selected_index = len(self._groups)
             self._groups.append(group)
+
+    @staticmethod
+    def _log_first_group_summary(tensors: list[Tensor]) -> None:
+        total_mib = sum(t.numel() * t.element_size() for t in tensors) / (1 << 20)
+        summary = ", ".join(
+            f"{tuple(t.shape)}:{str(t.dtype).replace('torch.', '')}({t.numel() * t.element_size() / (1 << 20):.1f}MiB)"
+            for t in tensors
+        )
+        logger.info("Activation offload L0 tensors (%d, %.1f MiB): %s", len(tensors), total_mib, summary)
 
     def _remove_token(self, token: _ActivationToken) -> None:
         if token.state == "candidate":

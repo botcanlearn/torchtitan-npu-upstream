@@ -391,9 +391,43 @@ class TrainingConfig(_BaseTrainingConfig):
     activation_offload_min_bytes: int = 1 << 20
     """Minimum eligible activation size for the first offload prototype."""
 
+    activation_offload_prefetch_depth: int | None = None
+    """Number of layers to prefetch ahead during activation offload backward.
+
+    ``None`` (default) uses ``1`` in eager mode and ``2`` in compiled mode.
+    """
+
+    activation_offload_skip_last_layers: int = 2
+    """Keep the last N layers' activations device-resident to overlap initial backward H2D."""
+
+    novaswap_pinned_cache_gb: int = 0
+    """Pinned CPU slab cache budget in GiB for NovaSwap reuse across microbatches.
+
+    ``0`` disables caching; ``-1`` allows unlimited retention.
+    """
+
     extension: TrainingExtensionConfig = field(
         default_factory=TrainingExtensionConfig,
     )
+
+    def __post_init__(self) -> None:
+        base_post_init = getattr(_BaseTrainingConfig, "__post_init__", None)
+        if base_post_init is not None:
+            base_post_init(self)
+        if self.activation_offload_min_bytes < 0:
+            raise ValueError(
+                f"activation_offload_min_bytes must be non-negative, got {self.activation_offload_min_bytes}"
+            )
+        if self.activation_offload_prefetch_depth is not None and self.activation_offload_prefetch_depth < 1:
+            raise ValueError(
+                f"activation_offload_prefetch_depth must be >= 1, got {self.activation_offload_prefetch_depth}"
+            )
+        if self.activation_offload_skip_last_layers < 0:
+            raise ValueError(
+                f"activation_offload_skip_last_layers must be >= 0, got {self.activation_offload_skip_last_layers}"
+            )
+        if self.novaswap_pinned_cache_gb < -1:
+            raise ValueError(f"novaswap_pinned_cache_gb must be >= -1, got {self.novaswap_pinned_cache_gb}")
 
 
 @dataclass(kw_only=True, slots=True)

@@ -1570,6 +1570,166 @@ def test_muon_groups_split_at_byte_budget(monkeypatch) -> None:
     assert [group.layouts for group in adapter.payloads] == [(layouts[0],), (layouts[1],), (layouts[2],)]
 
 
+def test_swap_optimizer_muon_config_validation_and_hostsparse_derivation(monkeypatch) -> None:
+    from torchtitan_npu.config.configs import OptimizerConfig
+    from torchtitan_npu.extensions.torchtitan.components.optimizer.optimizer import HostSparseOptimizersContainer
+
+    swap_cfg = product_swap.swap_optimizer(
+        OptimizersContainer.Config(), muon_swap_resident_groups=6, muon_swap_group_max_mb=256
+    )
+    assert isinstance(swap_cfg, OptimizerStateSwapContainer.Config)
+    assert (swap_cfg.muon_swap_resident_groups, swap_cfg.muon_swap_group_max_bytes) == (6, 256 * 1024 * 1024)
+
+    sparse_cfg = product_swap.swap_optimizer(
+        HostSparseOptimizersContainer.Config(), muon_swap_resident_groups=4, muon_swap_group_max_mb=128
+    )
+    assert isinstance(sparse_cfg, product_swap.HostSparseOptimizerStateSwapContainer.Config)
+    assert (sparse_cfg.muon_swap_resident_groups, sparse_cfg.muon_swap_group_max_bytes) == (4, 128 * 1024 * 1024)
+
+    for bad_groups in (0, 1):
+        with pytest.raises(ValueError, match="muon_swap_resident_groups"):
+            product_swap.swap_optimizer(OptimizersContainer.Config(), muon_swap_resident_groups=bad_groups)
+        with pytest.raises(ValueError, match="muon_swap_resident_groups"):
+            product_swap._MuonSwapAdapter(
+                SimpleNamespace(_bucket_plans=(), state={}), 0, {}, resident_groups=bad_groups
+            )
+    with pytest.raises(ValueError, match="muon_swap_group_max_mb"):
+        product_swap.swap_optimizer(OptimizersContainer.Config(), muon_swap_group_max_mb=0)
+
+    warnings: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(product_swap.logger, "warning", lambda *args: warnings.append(args))
+    cpu_cfg = product_swap.swap_optimizer(OptimizerConfig(_cpu_offload=True), muon_swap_resident_groups=4)
+    assert isinstance(cpu_cfg, product_swap.CpuOffloadOptimizersContainer.Config)
+    assert len(warnings) == 1
+
+
+def test_muon_multistep_byte_budget_eviction_and_deferred_prefetch(monkeypatch) -> None:
+    """Double-buffered Muon swap enforces byte budget over multi-step overlap and shares budget across small groups."""
+    parameters = [torch.nn.Parameter(torch.ones(4)) for _ in range(4)]
+    layouts = [SimpleNamespace(param=parameter, fqn=f"p{index}") for index, parameter in enumerate(parameters)]
+    first = SimpleNamespace(redistributed_items=(layouts[0],), unredistributed_items=(layouts[1],))
+    second = SimpleNamespace(redistributed_items=(layouts[2],), unredistributed_items=(layouts[3],))
+    for parameter in parameters:
+        parameter.grad = torch.ones_like(parameter)
+
+    class FakeRuntime:
+        def _enqueue_storage_to_compute(self, plan, slot, context, *, prepare):
+            del slot, context
+            for layout in plan.redistributed_items:
+                prepare(layout, None)
+            return plan
+
+    class FakeMuon:
+        def __init__(self) -> None:
+            self.state = {parameter: {} for parameter in parameters}
+            self._bucket_plans = (first, second)
+            self._parameter_compute_layouts = tuple(layouts)
+            self._first_step_validated = False
+            self._redistribution_runtime = FakeRuntime()
+
+        def _preflight_step(self) -> None:
+            if not self._first_step_validated:
+                for layout in self._parameter_compute_layouts:
+                    self._momentum(layout, layout.param.grad)
+                self._first_step_validated = True
+
+        def _momentum(self, layout, grad):
+            state = self.state[layout.param]
+            if "momentum_buffer" not in state:
+                state["momentum_buffer"] = grad.detach().clone()
+            return state["momentum_buffer"]
+
+        def _prepare_local(self, _layout, _out):
+            return None
+
+    phases: dict[str, str] = {}
+    evictions: list[str] = []
+    max_bytes_seen = 0
+    optimizer = FakeMuon()
+
+    def register_group(tensors, _name):
+        return SimpleNamespace(members=tuple(SimpleNamespace(byte_offset=0) for _ in tensors))
+
+    def offload(name, **_kwargs):
+        phases[name] = "D2H"
+
+    def restore(name):
+        nonlocal max_bytes_seen
+        assert phases.get(name) == "D2H"
+        phases[name] = "H2D"
+        max_bytes_seen = max(max_bytes_seen, optimizer._torchtitan_npu_muon_swap_adapter._resident_bytes)
+
+    def wait_release(name):
+        assert phases.get(name) == "D2H"
+        evictions.append(name)
+
+    _patch_container_swap_api(
+        monkeypatch,
+        SimpleNamespace(
+            register_group=register_group,
+            offload=offload,
+            restore=restore,
+            wait_device_if_needed=lambda _name: None,
+            wait_for_device_release=wait_release,
+            get_handle_phase=lambda name: phases.get(name),
+        ),
+    )
+    monkeypatch.setattr(
+        product_swap,
+        "torch_npu",
+        SimpleNamespace(npu=SimpleNamespace(stream=lambda _stream: nullcontext())),
+    )
+
+    OptimizerStateSwapContainer._swap_muon(optimizer, model_part=0, resident_groups=2, group_max_bytes=16)
+    adapter = optimizer._torchtitan_npu_muon_swap_adapter
+    assert adapter._resident_budget == 64
+
+    ctx = SimpleNamespace(transfer_stream=object())
+    for _step in range(2):
+        optimizer._preflight_step()
+        optimizer._redistribution_runtime._enqueue_storage_to_compute(
+            first, slot=None, context=ctx, prepare=optimizer._prepare_local
+        )
+        optimizer._redistribution_runtime._enqueue_storage_to_compute(
+            second, slot=None, context=ctx, prepare=optimizer._prepare_local
+        )
+        optimizer._prepare_local(layouts[1], None)
+        optimizer._prepare_local(layouts[3], None)
+
+    assert max_bytes_seen <= adapter._resident_budget
+    assert adapter._deferred_prefetch is None
+    assert len(evictions) >= 4
+
+    small_params = [torch.nn.Parameter(torch.ones(1)) for _ in range(5)]
+    small_plans = tuple(
+        SimpleNamespace(items=(SimpleNamespace(param=p, fqn=f"s{i}"),)) for i, p in enumerate(small_params)
+    )
+    small_opt = SimpleNamespace(
+        _bucket_plans=small_plans,
+        state={p: {"momentum_buffer": p.detach().clone()} for p in small_params},
+    )
+    small_phases: dict[str, str] = {}
+    small_evictions: list[str] = []
+    monkeypatch.setattr(
+        product_swap,
+        "swap_api",
+        SimpleNamespace(
+            register_group=register_group,
+            offload=lambda name: small_phases.__setitem__(name, "D2H"),
+            restore=lambda name: small_phases.__setitem__(name, "H2D"),
+            wait_for_device_release=small_evictions.append,
+            get_handle_phase=lambda name: small_phases.get(name),
+        ),
+    )
+    small_adapter = product_swap._MuonSwapAdapter(small_opt, 0, {}, resident_groups=2, group_max_bytes=16)
+    small_adapter.finalize_registration(require_complete=True)
+    for group in small_adapter.payloads:
+        small_adapter.restore(group)
+    assert len(small_adapter._resident_groups) == 5
+    assert small_adapter._resident_bytes == 40 <= small_adapter._resident_budget
+    assert small_evictions == []
+
+
 @pytest.mark.parametrize("override_name", ["virtual", "swap_optimizer"])
 def test_swap_preserves_host_sparse_update(monkeypatch, override_name):
     from torchtitan.components.optimizer import ParamGroupConfig

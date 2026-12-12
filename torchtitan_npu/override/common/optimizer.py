@@ -749,8 +749,24 @@ class _MuonSwapAdapter:
     """Own Muon momentum in bounded groups without changing FlexShard plans."""
 
     def __init__(
-        self, optimizer: DistMuon, model_part: int, locations: dict[tuple[torch.Tensor, str], tuple[str, int]]
+        self,
+        optimizer: DistMuon,
+        model_part: int,
+        locations: dict[tuple[torch.Tensor, str], tuple[str, int]],
+        *,
+        resident_groups: int | None = None,
+        group_max_bytes: int | None = None,
     ):
+        resolved_groups = _MUON_SWAP_RESIDENT_GROUPS if resident_groups is None else resident_groups
+        resolved_max_bytes = _MUON_SWAP_GROUP_MAX_BYTES if group_max_bytes is None else group_max_bytes
+        if resolved_groups < 2:
+            raise ValueError(
+                f"muon_swap_resident_groups must be >= 2 for double-buffered prefetch, got {resolved_groups}"
+            )
+        if resolved_max_bytes <= 0:
+            raise ValueError(f"muon_swap_group_max_bytes must be > 0, got {resolved_max_bytes}")
+        self._resident_groups_limit = resolved_groups
+        self._group_max_bytes = resolved_max_bytes
         self.optimizer = optimizer
         self.locations = locations
         self.ordered_plans = tuple(getattr(optimizer, "_bucket_plans", ()))
@@ -761,6 +777,7 @@ class _MuonSwapAdapter:
         self._resident_groups: deque[_MuonSwapGroup] = deque()
         self._resident_group_ids: set[int] = set()
         self._resident_bytes = 0
+        self._deferred_prefetch: _MuonSwapGroup | None = None
         for index, plan in enumerate(self.ordered_plans):
             key = self.key(plan)
             if key in self.groups:
@@ -827,9 +844,9 @@ class _MuonSwapAdapter:
         current_bytes = 0
         for layout in layouts:
             layout_bytes = self._layout_nbytes(layout)
-            if layout_bytes > _MUON_SWAP_GROUP_MAX_BYTES:
+            if layout_bytes > self._group_max_bytes:
                 raise ValueError(f"Muon momentum for {layout.fqn!r} exceeds the swap group byte limit")
-            if current and current_bytes + layout_bytes > _MUON_SWAP_GROUP_MAX_BYTES:
+            if current and current_bytes + layout_bytes > self._group_max_bytes:
                 yield tuple(current)
                 current = []
                 current_bytes = 0
@@ -915,31 +932,62 @@ class _MuonSwapAdapter:
 
     @property
     def _resident_budget(self) -> int:
-        # Conservatively reserve both state and equally sized H2D staging for each resident group.
-        return 2 * _MUON_SWAP_RESIDENT_GROUPS * _MUON_SWAP_GROUP_MAX_BYTES
+        # Byte-budget multiplier for double-buffered residency (state + equally sized H2D staging
+        # per group); small groups share the byte budget rather than a strict group-count cap.
+        return 2 * self._resident_groups_limit * self._group_max_bytes
 
-    def _reserve(self, group: _MuonSwapGroup) -> None:
+    def _evictable_bytes(self) -> int:
+        return sum(
+            2 * resident.state_nbytes
+            for resident in self._resident_groups
+            if swap_api.get_handle_phase(resident.name) == "D2H"
+        )
+
+    def _evict_oldest_d2h(self) -> bool:
+        for resident in self._resident_groups:
+            if swap_api.get_handle_phase(resident.name) == "D2H":
+                swap_api.wait_for_device_release(resident.name)
+                self._resident_groups.remove(resident)
+                self._resident_group_ids.remove(id(resident))
+                self._resident_bytes -= 2 * resident.state_nbytes
+                return True
+        return False
+
+    def _reserve(self, group: _MuonSwapGroup, *, allow_defer: bool = False) -> bool:
         if id(group) in self._resident_group_ids:
-            return
+            self._resident_groups.remove(group)
+            self._resident_groups.append(group)
+            return True
         required_bytes = 2 * group.state_nbytes
+        if (
+            allow_defer
+            and self._resident_bytes + required_bytes > self._resident_budget
+            and self._resident_bytes - self._evictable_bytes() + required_bytes > self._resident_budget
+        ):
+            return False
         while self._resident_groups and self._resident_bytes + required_bytes > self._resident_budget:
-            oldest = self._resident_groups[0]
-            assert swap_api.get_handle_phase(oldest.name) == "D2H", "Cannot evict a live Muon group"
-            swap_api.wait_for_device_release(oldest.name)
-            self._resident_groups.popleft()
-            self._resident_group_ids.remove(id(oldest))
-            self._resident_bytes -= 2 * oldest.state_nbytes
+            if not self._evict_oldest_d2h():
+                raise AssertionError("Cannot evict a live Muon group")
         self._resident_groups.append(group)
         self._resident_group_ids.add(id(group))
         self._resident_bytes += required_bytes
+        return True
 
-    def restore(self, group: _MuonSwapGroup) -> None:
+    def restore(self, group: _MuonSwapGroup, *, allow_defer: bool = False) -> bool:
         self.finalize_registration(require_complete=False)
         if not group.registered_layout_ids:
-            return
+            if self._deferred_prefetch is group:
+                self._deferred_prefetch = None
+            return False
         if swap_api.get_handle_phase(group.name) == "D2H":
-            self._reserve(group)
+            if not self._reserve(group, allow_defer=allow_defer):
+                if self._deferred_prefetch is None:
+                    self._deferred_prefetch = group
+                return False
             swap_api.restore(group.name)
+        if self._deferred_prefetch is group:
+            self._deferred_prefetch = None
+        return True
 
     def first_consumed_group(self, plan: Any) -> _MuonSwapGroup | None:
         self.finalize_registration(require_complete=False)
@@ -951,7 +999,7 @@ class _MuonSwapAdapter:
     def prefetch_first_consumed_group(self, plan: Any) -> None:
         group = self.first_consumed_group(plan)
         if group is not None:
-            self.restore(group)
+            self.restore(group, allow_defer=True)
 
     def prefetch_first_plan(self) -> None:
         if self.ordered_plans:
@@ -968,7 +1016,7 @@ class _MuonSwapAdapter:
     def prefetch_successor(self, group: _MuonSwapGroup) -> None:
         successor = self.next_consumed_group(group)
         if successor is not None:
-            self.restore(successor)
+            self.restore(successor, allow_defer=True)
 
     def wait_for(self, layout: Any) -> _MuonSwapGroup | None:
         group = self.group_for(layout)
@@ -980,6 +1028,10 @@ class _MuonSwapAdapter:
     def finish_prepare(self, group: _MuonSwapGroup, layout: Any) -> None:
         if id(layout) == group.last_consumer_layout_id:
             swap_api.offload(group.name)
+            deferred = self._deferred_prefetch
+            if deferred is not None:
+                self._deferred_prefetch = None
+                self.restore(deferred, allow_defer=True)
 
 
 class OptimizerStateSwapContainer(OptimizersContainer):
@@ -987,7 +1039,8 @@ class OptimizerStateSwapContainer(OptimizersContainer):
 
     @dataclass(kw_only=True, slots=True)
     class Config(OptimizersContainer.Config):
-        pass
+        muon_swap_resident_groups: int | None = None
+        muon_swap_group_max_bytes: int | None = None
 
     def __init__(self, config: Config, *, model_parts: list[Any]) -> None:
         super().__init__(config=config, model_parts=model_parts)
@@ -1008,12 +1061,23 @@ class OptimizerStateSwapContainer(OptimizersContainer):
                         "DistMuon optimizer must own parameters from exactly "
                         f"one model part, got part indices {sorted(part_indices)}"
                     )
-                self._swap_muon(optimizer, next(iter(part_indices)))
+                self._swap_muon(
+                    optimizer,
+                    next(iter(part_indices)),
+                    resident_groups=config.muon_swap_resident_groups,
+                    group_max_bytes=config.muon_swap_group_max_bytes,
+                )
             elif isinstance(optimizer, torch.optim.AdamW):
                 self._swap_adamw(optimizer)
 
     @staticmethod
-    def _swap_muon(optimizer: DistMuon, model_part: int) -> None:
+    def _swap_muon(
+        optimizer: DistMuon,
+        model_part: int,
+        *,
+        resident_groups: int | None = None,
+        group_max_bytes: int | None = None,
+    ) -> None:
         checkpoint_locations: dict[tuple[torch.Tensor, str], tuple[str, int]] = {}
         setattr(optimizer, "_torchtitan_npu_checkpoint_locations", checkpoint_locations)  # noqa: B010
         original_momentum = optimizer._momentum
@@ -1021,7 +1085,13 @@ class OptimizerStateSwapContainer(OptimizersContainer):
         original_preflight_step = getattr(optimizer, "_preflight_step", None)
         runtime = optimizer._redistribution_runtime
         original_enqueue_storage_to_compute = runtime._enqueue_storage_to_compute
-        adapter = _MuonSwapAdapter(optimizer, model_part, checkpoint_locations)
+        adapter = _MuonSwapAdapter(
+            optimizer,
+            model_part,
+            checkpoint_locations,
+            resident_groups=resident_groups,
+            group_max_bytes=group_max_bytes,
+        )
         setattr(optimizer, "_torchtitan_npu_muon_swap_adapter", adapter)  # noqa: B010
         deferred_d2h_names: list[str] | None = None
         bootstrap_active = original_preflight_step is not None and not optimizer._first_step_validated
@@ -1373,11 +1443,19 @@ def _swapped_state_tensors(
 class HostSparseOptimizerStateSwapContainer(  # pyrefly: ignore [inconsistent-inheritance]
     OptimizerStateSwapContainer, HostSparseOptimizersContainer
 ):
-    """Apply the upstream dense-state swap while retaining Host sparse updates."""
+    """Apply the upstream dense-state swap while retaining Host sparse updates.
+
+    Note that this container's ``Config`` deliberately inherits only from
+    ``HostSparseOptimizersContainer.Config`` (single base to avoid duplicating
+    ``slots=True`` fields across independent ``OptimizersContainer.Config``
+    branches), so ``isinstance(cfg, OptimizerStateSwapContainer.Config)`` is
+    ``False`` even though the container itself subclasses both.
+    """
 
     @dataclass(kw_only=True, slots=True)
-    class Config(HostSparseOptimizersContainer.Config, OptimizerStateSwapContainer.Config):
-        pass
+    class Config(HostSparseOptimizersContainer.Config):  # pyrefly: ignore [bad-override]
+        muon_swap_resident_groups: int | None = None
+        muon_swap_group_max_bytes: int | None = None
 
 
 @override(
@@ -1389,9 +1467,34 @@ class HostSparseOptimizerStateSwapContainer(  # pyrefly: ignore [inconsistent-in
 )
 def swap_optimizer(
     cfg: OptimizersContainer.Config,
+    muon_swap_resident_groups: int | None = None,
+    muon_swap_group_max_mb: int | None = None,
 ) -> OptimizersContainer.Config:
+    """Derive swap-backed optimizer config with optional Muon byte-budget tuning.
+
+    ``muon_swap_resident_groups`` (>= 2, default 2) scales the double-buffered
+    resident byte budget ``2 * resident_groups * group_max_bytes`` (state plus
+    H2D staging) rather than capping small-group count.
+    """
+    if muon_swap_resident_groups is not None and muon_swap_resident_groups < 2:
+        raise ValueError(
+            f"muon_swap_resident_groups must be >= 2 for double-buffered prefetch, got {muon_swap_resident_groups}"
+        )
+    if muon_swap_group_max_mb is not None and muon_swap_group_max_mb <= 0:
+        raise ValueError(f"muon_swap_group_max_mb must be > 0, got {muon_swap_group_max_mb}")
     if getattr(cfg, "_cpu_offload", False):
+        if muon_swap_resident_groups is not None or muon_swap_group_max_mb is not None:
+            logger.warning(
+                "Ignoring muon_swap_resident_groups=%s, muon_swap_group_max_mb=%s "
+                "because --training.enable-cpu-offload routes swap_optimizer to cpu_offload.",
+                muon_swap_resident_groups,
+                muon_swap_group_max_mb,
+            )
         return cpu_offload(cfg)
+    swap_kwargs = {
+        "muon_swap_resident_groups": muon_swap_resident_groups,
+        "muon_swap_group_max_bytes": (None if muon_swap_group_max_mb is None else muon_swap_group_max_mb * 1024 * 1024),
+    }
     if isinstance(cfg, HostSparseOptimizersContainer.Config):
-        return derive(cfg, HostSparseOptimizerStateSwapContainer.Config)
-    return derive(cfg, OptimizerStateSwapContainer.Config)
+        return derive(cfg, HostSparseOptimizerStateSwapContainer.Config, **swap_kwargs)
+    return derive(cfg, OptimizerStateSwapContainer.Config, **swap_kwargs)

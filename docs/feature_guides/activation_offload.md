@@ -1,6 +1,8 @@
 # 激活卸载
 
-在 Ascend NPU 的 eager 训练中，`--training.enable-activation-offload` 可以把逐层 checkpoint 保存的激活搬到 CPU。FullAC 每层选择一个边界输入，SelectiveAC 还可以卸载其策略保存的算子输出。两种模式共用 NovaSwap 的 pinned memory、D2H 流和 H2D 流。该功能默认关闭，要求 pipeline parallel degree 为 1。
+在 Ascend NPU 的 eager 与 `torch.compile` 训练中，`--training.enable-activation-offload` 可以把逐层 checkpoint 或编译块保存的激活搬到 CPU。eager 模式下 FullAC 每层选择一个边界输入，SelectiveAC 还可以卸载其策略保存的算子输出；编译模式下在外层已编译的 `CheckpointWrapper` 或 `model.layers` 块上通过 `saved_tensors_hooks` 卸载全部跨前后向保存激活。两种模式共用 NovaSwap 的 pinned memory、D2H 流和 H2D 流。该功能默认关闭，要求 pipeline parallel degree 为 1。
+
+当 `--compile.enable` 开启但模型块并未处于外层编译态时（例如仅 `--compile.components loss`、DeepSeek-V4 `CP > 1` 下为保护通信重算顺序采用“先编译内层 block 再套 `FullAC`”，或 `CP > 1` 下主动关闭模型编译），训练器会自动回退到 eager 边界卸载路径，不破坏原有 AC/compile 包装顺序。
 
 ## 启用方式
 
@@ -41,6 +43,16 @@ bash examples/deepseek_v4/debug/deepseek_v4_flash_8p_cpt_4k_a5.sh \
 ```
 
 标记为 `MUST_SAVE` 的算子输出仍需满足位于 NPU、连续、覆盖完整 storage 且不小于 `--training.activation-offload-min-bytes`（默认 1 MiB）的条件，才会被卸载到 CPU。`GraphTrainer` 路径的 `memory_policy.py` 不作用于 eager 激活卸载。
+
+## 编译态卸载与调优参数
+
+开启 `--training.enable-activation-offload` 时支持以下训练参数控制预取、尾层驻留和 NovaSwap 锁页内存池复用：
+
+- `--training.activation-offload-prefetch-depth`（默认 `None`，显式设置须 `>= 1`）：反向按层向前预取的组数。未显式设置时按实际卸载模式自动解析——eager 模式为 `1`（与基线保持一致，零额外峰值显存开销），编译态卸载为 `2`（更充分掩盖 H2D）。
+- `--training.activation-offload-skip-last-layers`（默认 `2`，须 `>= 0`）：仅编译态卸载生效，保持最后 `N` 层激活驻留设备不卸载，在反向初始阶段通过输出 backward hook 立即触发前序已卸载层的 H2D 预取。
+- `--training.novaswap-pinned-cache-gb`（默认 `0`，须 `>= -1`）：每进程 NovaSwap 锁页 CPU slab 缓存上限（GiB）。`0` 表示不保留空 slab（保持原行为），正整数启用跨 microbatch/step 的 pinned slab 复用，`-1` 表示不设上限。
+
+编译态卸载在外层调用点记录模块参数、buffer 以及非首位置参数（`args[1:]` 与 `kwargs`，如 RoPE `freqs_cis`、attention mask 等共享输入）的 storage 指针并排除卸载，仅卸载符合阈值和紧凑存储条件的层间激活。所有保留在设备上的未卸载张量（排除项、过小张量、重复项与输出别名）均在 `pack` 时以轻量包装记录 `(tensor.detach(), version)`，并在 `unpack` 返回前校验 `_version`，防止前向后原地改写静默污染反向梯度。
 
 ## 传输顺序与内存
 

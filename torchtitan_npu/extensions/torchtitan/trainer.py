@@ -197,6 +197,12 @@ class TrainerEx(Trainer):
             )
 
         set_allow_hf32(config.training.extension.allow_hf32)
+        pinned_cache_gb = getattr(config.training, "novaswap_pinned_cache_gb", None)
+        if pinned_cache_gb is not None:
+            from torchtitan_npu.extensions.novaswap.storage.pinned_cpu_memory_pool import PinnedCpuStorage
+
+            max_cached_bytes = -1 if pinned_cache_gb < 0 else pinned_cache_gb * (1 << 30)
+            PinnedCpuStorage.configure(max_cached_bytes=max_cached_bytes)
         # Both parent initialization paths apply overrides before building the model.
         configure_router_override(config)
         if getattr(config.training, "enable_cpu_offload", False):
@@ -277,22 +283,7 @@ class TrainerEx(Trainer):
 
         self.anticipatory_schedule = AnticipatorySchedule(self) if config.anticipatory.enable else None
 
-        self.activation_offload: ActivationBoundaryOffload | None = None
-        if getattr(config.training, "enable_activation_offload", False):
-            from torchtitan_npu.extensions.cpu_offload import activation_offload
-
-            selective = isinstance(config.activation_checkpoint, SelectiveAC.Config)
-            if not selective and not isinstance(config.activation_checkpoint, FullAC.Config):
-                raise ValueError("--training.enable-activation-offload requires eager FullAC or SelectiveAC")
-            if config.parallelism.pipeline_parallel_degree > 1:
-                raise ValueError("--training.enable-activation-offload does not support pipeline parallelism")
-            if config.compile.enable:
-                raise ValueError("--training.enable-activation-offload requires eager execution")
-            self.activation_offload = activation_offload.ActivationBoundaryOffload(
-                min_tensor_bytes=config.training.activation_offload_min_bytes,
-                selective=selective,
-            )
-            self.activation_offload.install(self.model_parts)
+        self.activation_offload: ActivationBoundaryOffload | None = self._build_activation_offload(config)
 
         # CPU affinity final phase: every runtime thread it manages (acl /
         # release / watchdog / CANN internals) is born by now, so binding
@@ -306,6 +297,35 @@ class TrainerEx(Trainer):
             self.affinity = AffinityExtension.start()
         else:
             self.affinity = self.affinity.finalize()
+
+    def _build_activation_offload(self, config: Config) -> "ActivationBoundaryOffload | None":
+        if not getattr(config.training, "enable_activation_offload", False):
+            return None
+        from torchtitan_npu.extensions.cpu_offload import activation_offload
+
+        selective = isinstance(config.activation_checkpoint, SelectiveAC.Config)
+        model_compile_requested = bool(config.compile.enable and "model" in (config.compile.components or ()))
+        compiled = model_compile_requested and activation_offload.ActivationBoundaryOffload.has_compiled_targets(
+            self.model_parts
+        )
+        if model_compile_requested and not compiled:
+            logger.info(
+                "Model blocks are not outer-compiled (e.g. inner-compiled under FullAC or compile disabled "
+                "under CP); falling back to eager activation boundary offload"
+            )
+        if not compiled and not selective and not isinstance(config.activation_checkpoint, FullAC.Config):
+            raise ValueError("--training.enable-activation-offload requires FullAC or SelectiveAC in eager mode")
+        if config.parallelism.pipeline_parallel_degree > 1:
+            raise ValueError("--training.enable-activation-offload does not support pipeline parallelism")
+        scheduler = activation_offload.ActivationBoundaryOffload(
+            min_tensor_bytes=config.training.activation_offload_min_bytes,
+            selective=selective,
+            compiled=compiled,
+            prefetch_depth=getattr(config.training, "activation_offload_prefetch_depth", None),
+            skip_last_layers=getattr(config.training, "activation_offload_skip_last_layers", 2),
+        )
+        scheduler.install(self.model_parts)
+        return scheduler
 
     def forward_backward_step(self, *args: Any, **kwargs: Any) -> Any:
         if self.anticipatory_schedule is not None:
