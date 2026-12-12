@@ -25,7 +25,24 @@ class KernelFrame:
     residual: torch.Tensor | None = None
 
 
-def _xchg_metadata(token_locations, requested_tokens, *, rank):
+# Dynamo's maybe_mark_dynamic still applies 0/1 static specialization on dim-0 sizes.
+# Biasing each per-peer size-carrier tensor by +2 keeps its shape >= 2 for every
+# non-negative split count (including 0 and 1), while leaving the split size a backed
+# SymInt (size(0) - _SPLIT_SIZE_BIAS) that inductor defines in backward.
+_SPLIT_SIZE_BIAS = 2
+
+
+def _split_size_carrier(count: int, *, device: torch.device) -> torch.Tensor:
+    return torch.empty(count + _SPLIT_SIZE_BIAS, dtype=torch.uint8, device=device)
+
+
+def _invert_permutation(perm: torch.Tensor) -> torch.Tensor:
+    inv = torch.empty_like(perm)
+    inv[perm] = torch.arange(perm.numel(), device=perm.device, dtype=perm.dtype)
+    return inv
+
+
+def _xchg_metadata(token_locations, requested_tokens, *, rank, target_device: torch.device | None = None):
     """Route each consumer's requested global tokens from their physical owners.
 
     token_locations[token] = owner_rank * local_length + owner_local_index.
@@ -36,12 +53,14 @@ def _xchg_metadata(token_locations, requested_tokens, *, rank):
     outgoing = [tokens[owners[tokens] == rank] for tokens in requested_tokens]
     wanted = requested_tokens[rank]
     incoming = [wanted[owners[wanted] == peer] for peer in range(len(requested_tokens))]
-    # Per-peer index tensors: numel() is a backed split size (a shape), so inductor
-    # emits its definition; counts read back via .tolist() would be unbacked SymInts.
+    device = token_locations.device if target_device is None else target_device
+    # Biased per-peer carrier tensors: size(0) - _SPLIT_SIZE_BIAS is a backed split size
+    # (never hitting Dynamo 0/1 specialization), so inductor emits its definition without
+    # per-batch recompilation across CP peers.
     return (
         token_locations[torch.cat(outgoing)] % local_length,
-        tuple(outgoing),
-        tuple(incoming),
+        tuple(_split_size_carrier(tokens.numel(), device=device) for tokens in outgoing),
+        tuple(_split_size_carrier(tokens.numel(), device=device) for tokens in incoming),
         torch.cat(incoming),
     )
 
@@ -56,21 +75,33 @@ class FlattenMetadata:
     recv_index: torch.Tensor
 
     @classmethod
-    def build(cls, permutation, *, cp_size, cp_rank):
-        token_locations = torch.argsort(permutation.flatten())
+    def build(cls, permutation, *, cp_size, cp_rank, token_locations=None, target_device=None):
+        work_dev = permutation.device
+        out_dev = work_dev if target_device is None else target_device
+        if token_locations is None:
+            token_locations = _invert_permutation(permutation.flatten())
         local_length = permutation.numel() // cp_size
-        requested = list(torch.arange(permutation.numel(), device=permutation.device).split(local_length))
+        requested = list(torch.arange(permutation.numel(), device=work_dev).split(local_length))
         send_index, send_per_peer, recv_per_peer, received_tokens = _xchg_metadata(
-            token_locations, requested, rank=cp_rank
+            token_locations, requested, rank=cp_rank, target_device=out_dev
         )
-        if torch.equal(send_index, torch.arange(local_length, device=permutation.device)):
+        if torch.equal(send_index, torch.arange(local_length, device=work_dev)):
             send_index = None
+        else:
+            send_index = send_index.to(out_dev, non_blocking=True)
+        recv_index = torch.argsort(received_tokens).to(out_dev, non_blocking=True)
         return cls(
             send_index=send_index,
             send_per_peer=send_per_peer,
             recv_per_peer=recv_per_peer,
-            recv_index=torch.argsort(received_tokens),
+            recv_index=recv_index,
         )
+
+    def send_split_sizes(self) -> list[int]:
+        return [t.size(0) - _SPLIT_SIZE_BIAS for t in self.send_per_peer]
+
+    def recv_split_sizes(self) -> list[int]:
+        return [t.size(0) - _SPLIT_SIZE_BIAS for t in self.recv_per_peer]
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -84,10 +115,26 @@ class WindowMetadata:
     tail_index: torch.Tensor | None
 
     @classmethod
-    def build(cls, permutation, cu_seqlens, *, head: DocumentRanges, tail: DocumentRanges | None, window_size, cp_rank):
+    def build(
+        cls,
+        permutation,
+        cu_seqlens,
+        *,
+        head: DocumentRanges,
+        tail: DocumentRanges | None,
+        window_size,
+        cp_rank,
+        token_locations=None,
+        target_device=None,
+    ):
+        work_dev = permutation.device
+        out_dev = work_dev if target_device is None else target_device
         cp_size = head.start.size(0)
         local_length = permutation.numel() // cp_size
-        token_locations = torch.argsort(permutation.flatten())
+        if token_locations is None:
+            token_locations = _invert_permutation(permutation.flatten())
+        owners_all = token_locations // local_length
+        perm_2d = permutation.reshape(cp_size, local_length)
         head_window = head.window(cu_seqlens, window_size)
         head_prefix = DocumentRanges(head_window.start, head.start)
         tail_window, tail_prefix = None, None
@@ -96,29 +143,47 @@ class WindowMetadata:
             tail_prefix = DocumentRanges(tail_window.start, tail.start)
         requested = []
         for peer in range(cp_size):
-            tokens = head_prefix.token_ids(peer)
-            if tail_prefix is not None:
-                tokens = torch.cat((tokens, tail_prefix.token_ids(peer)))
-            tokens = tokens.unique(sorted=True)
-            remote = tokens[token_locations[tokens] // local_length != peer]
-            # Route one actual local key through the collective as well. Even a rank
-            # with no remote halo must participate when checkpointing replays it.
-            local_key = permutation.reshape(cp_size, local_length)[peer, :1]
+            if tail_prefix is None:
+                # Per-document head prefixes are already strictly disjoint and ascending.
+                tokens = head_prefix.token_ids(peer)
+            else:
+                h_tok = head_prefix.token_ids(peer)
+                t_start = torch.maximum(tail_prefix.start[peer], head.start[peer])
+                t_end = torch.maximum(t_start, tail_prefix.end[peer])
+                t_tok = DocumentRanges(t_start.unsqueeze(0), t_end.unsqueeze(0)).token_ids(0)
+                tokens = torch.cat((h_tok, t_tok))
+                if tokens.numel() > 1:
+                    tokens, _ = torch.sort(tokens)
+            remote = tokens[owners_all[tokens] != peer]
+            # Route two actual local keys (when available) through the collective as well.
+            # Even a rank with no remote halo must participate when checkpointing replays it,
+            # and keeping >= 2 elements avoids Dynamo 0/1 specialization on send_index/received.
+            local_key = perm_2d[peer, : min(2, local_length)]
             requested.append(torch.cat((remote, local_key)))
         send_index, send_per_peer, recv_per_peer, received_tokens = _xchg_metadata(
-            token_locations, requested, rank=cp_rank
+            token_locations, requested, rank=cp_rank, target_device=out_dev
         )
         token_to_buffer = token_locations % local_length
-        token_to_buffer[received_tokens] = (
-            torch.arange(received_tokens.numel(), device=permutation.device) + local_length
+        token_to_buffer[received_tokens] = torch.arange(received_tokens.numel(), device=work_dev) + local_length
+        head_index = token_to_buffer[head_window.token_ids(cp_rank)].to(out_dev, non_blocking=True)
+        tail_index = (
+            None
+            if tail_window is None
+            else token_to_buffer[tail_window.token_ids(cp_rank)].to(out_dev, non_blocking=True)
         )
         return cls(
-            send_index=send_index,
+            send_index=send_index.to(out_dev, non_blocking=True),
             send_per_peer=send_per_peer,
             recv_per_peer=recv_per_peer,
-            head_index=token_to_buffer[head_window.token_ids(cp_rank)],
-            tail_index=None if tail_window is None else token_to_buffer[tail_window.token_ids(cp_rank)],
+            head_index=head_index,
+            tail_index=tail_index,
         )
+
+    def send_split_sizes(self) -> list[int]:
+        return [t.size(0) - _SPLIT_SIZE_BIAS for t in self.send_per_peer]
+
+    def recv_split_sizes(self) -> list[int]:
+        return [t.size(0) - _SPLIT_SIZE_BIAS for t in self.recv_per_peer]
 
 
 def compressor_boundaries(cu_seqlens: torch.Tensor, *, width: int, rank: int, ratio: int) -> torch.Tensor:
@@ -129,11 +194,28 @@ def compressor_boundaries(cu_seqlens: torch.Tensor, *, width: int, rank: int, ra
     return torch.cat((inside.new_zeros(1), inside, inside.new_full((1,), end - start))).to(torch.int32)
 
 
+def _is_identity_permutation_cpu(perm: torch.Tensor) -> bool:
+    """Check on CPU whether a 1-D permutation tensor equals ``[0, 1, ..., N - 1]``."""
+    if perm.device.type != "cpu" or perm.is_meta:
+        return False
+    n = perm.numel()
+    if n == 0:
+        return True
+    if int(perm[0]) != 0 or int(perm[-1]) != n - 1:
+        return False
+    if n == 1:
+        return True
+    return torch.equal(perm, torch.arange(n, dtype=perm.dtype))
+
+
 @dataclass(frozen=True, kw_only=True, slots=True)
 class CPExchanges:
     cmp: FlattenMetadata
     swa: WindowMetadata
     compressor_cu_seqlens: torch.Tensor | None = None
+    cmp_gather_to_flat: torch.Tensor | None = None
+    local_position_k: torch.Tensor | None = None
+    cmp_gather_is_identity: bool = False
 
 
 for metadata_type in (KernelFrame, FlattenMetadata, WindowMetadata, CPExchanges):
@@ -175,10 +257,47 @@ class DeepSeekV4Metadata:
             raise ValueError(f"a compression ratio must not be negative, got {ratio}.")
         if positions.dim() != 2:
             raise ValueError(f"positions must be [B, S], got shape {tuple(positions.shape)}.")
+        from torchtitan_npu.patches.torchtitan.models.common.attention_metadata import (
+            attention_metadata_build_context,
+        )
+
         flat = positions.reshape(-1)
-        rows = torch.arange(flat.numel(), device=flat.device, dtype=torch.int64)
-        cu_seq_q = torch.cat((torch.unique_consecutive(rows - flat), rows.new_tensor([rows.numel()]))).to(torch.int32)
-        lengths = torch.diff(cu_seq_q).to(torch.int32)
+        compiling_or_meta = torch.compiler.is_compiling() or flat.is_meta
+        build_ctx = None if compiling_or_meta else attention_metadata_build_context()
+        cache_key = (
+            (id(positions), positions.data_ptr(), tuple(positions.shape), positions.dtype, positions.device)
+            if build_ctx is not None
+            else None
+        )
+        cached = (
+            build_ctx.doc_boundaries_cache.get(cache_key) if build_ctx is not None and cache_key is not None else None
+        )
+        if cached is not None and cached[0] is positions:
+            _, cu_seq_q, lengths = cached
+        else:
+            use_cpu = not compiling_or_meta and build_ctx is not None and build_ctx.use_cpu_doc_boundaries
+            if use_cpu:
+                flat_cpu = flat.detach().to(device="cpu", dtype=torch.int64)
+                if flat_cpu.numel() == 0:
+                    cu_cpu = torch.zeros(1, dtype=torch.int32)
+                else:
+                    if flat_cpu.numel() > 1:
+                        starts = torch.nonzero(flat_cpu[1:] != (flat_cpu[:-1] + 1)).reshape(-1) + 1
+                        start_idx = torch.cat((flat_cpu.new_zeros(1), starts))
+                    else:
+                        start_idx = flat_cpu.new_zeros(1)
+                    cu_vals = start_idx - flat_cpu[start_idx]
+                    cu_cpu = torch.cat((cu_vals, flat_cpu.new_tensor([flat_cpu.numel()]))).to(torch.int32)
+                cu_seq_q = cu_cpu.to(device=flat.device, non_blocking=True)
+                lengths = torch.diff(cu_cpu).to(device=flat.device, dtype=torch.int32, non_blocking=True)
+            else:
+                rows = torch.arange(flat.numel(), device=flat.device, dtype=torch.int64)
+                cu_seq_q = torch.cat((torch.unique_consecutive(rows - flat), rows.new_tensor([rows.numel()]))).to(
+                    torch.int32
+                )
+                lengths = torch.diff(cu_seq_q).to(torch.int32)
+            if build_ctx is not None and cache_key is not None:
+                build_ctx.doc_boundaries_cache[cache_key] = (positions, cu_seq_q, lengths)
         cmp_k = None
         if ratio > 0:
             cmp_k = KernelFrame(
@@ -239,39 +358,137 @@ class DeepSeekV4Metadata:
     def per_doc_cp_metadata(
         self, *, permutation: torch.Tensor, cp_size: int, cp_rank: int, window_size: int, zigzag: bool = False
     ) -> Self:
+        from torchtitan_npu.patches.torchtitan.models.common.attention_metadata import cp_exchange_cache
+
         num_chunks = 2 * cp_size if zigzag else cp_size
         width = permutation.numel() // cp_size
+        out_dev = permutation.device
+        use_cpu = out_dev.type != "cpu" and not torch.compiler.is_compiling() and not permutation.is_meta
+
+        cache = cp_exchange_cache()
+        cache_key = (id(permutation), window_size, cp_size, cp_rank, zigzag)
+        shared = cache.get(cache_key) if cache is not None else None
+        if shared is None:
+            perm_work = permutation.detach().to("cpu") if use_cpu else permutation
+            cu_work = self.cu_seqlens.detach().to("cpu") if use_cpu else self.cu_seqlens
+            q_cu_work = self.q.cu_seqlens.detach().to("cpu") if use_cpu else self.q.cu_seqlens
+            seqused_work = self.q.seqused.detach().to("cpu") if use_cpu else self.q.seqused
+            token_ids_work = perm_work.reshape(cp_size, width)
+            query_cu_work = q_cu_work // num_chunks
+            head_work = DocumentRanges.build(token_ids_work, query_cu_work)
+            tail_work = DocumentRanges.build(token_ids_work, query_cu_work + width // 2) if zigzag else None
+            head_window_work = head_work.window(cu_work, window_size)
+            tail_window_work = None if tail_work is None else tail_work.window(cu_work, window_size)
+            token_locations_work = _invert_permutation(perm_work.flatten())
+            cmp_plan = FlattenMetadata.build(
+                perm_work,
+                cp_size=cp_size,
+                cp_rank=cp_rank,
+                token_locations=token_locations_work,
+                target_device=out_dev,
+            )
+            swa_plan = WindowMetadata.build(
+                perm_work,
+                cu_work,
+                head=head_work,
+                tail=tail_work,
+                window_size=window_size,
+                cp_rank=cp_rank,
+                token_locations=token_locations_work,
+                target_device=out_dev,
+            )
+            rank_tokens = token_ids_work[cp_rank].to(out_dev, non_blocking=True) if use_cpu else token_ids_work[cp_rank]
+            local_position_k = self.position_k.index_select(1, rank_tokens)
+            head_rank = DocumentRanges(
+                head_work.start[cp_rank].to(out_dev, non_blocking=True),
+                head_work.end[cp_rank].to(out_dev, non_blocking=True),
+            )
+            head_win_rank = DocumentRanges(
+                head_window_work.start[cp_rank].to(out_dev, non_blocking=True),
+                head_window_work.end[cp_rank].to(out_dev, non_blocking=True),
+            )
+            tail_rank = (
+                None
+                if tail_work is None
+                else DocumentRanges(
+                    tail_work.start[cp_rank].to(out_dev, non_blocking=True),
+                    tail_work.end[cp_rank].to(out_dev, non_blocking=True),
+                )
+            )
+            tail_win_rank = (
+                None
+                if tail_window_work is None
+                else DocumentRanges(
+                    tail_window_work.start[cp_rank].to(out_dev, non_blocking=True),
+                    tail_window_work.end[cp_rank].to(out_dev, non_blocking=True),
+                )
+            )
+            shared = (
+                perm_work,
+                seqused_work,
+                token_locations_work,
+                cmp_plan,
+                swa_plan,
+                local_position_k,
+                head_rank,
+                head_win_rank,
+                tail_rank,
+                tail_win_rank,
+            )
+            if cache is not None:
+                cache[cache_key] = shared
+        else:
+            (
+                perm_work,
+                seqused_work,
+                token_locations_work,
+                cmp_plan,
+                swa_plan,
+                local_position_k,
+                head_rank,
+                head_win_rank,
+                tail_rank,
+                tail_win_rank,
+            ) = shared
+
         if zigzag:
             alignment = num_chunks * max(self.ratio, 1)
-            if torch.any(self.q.seqused % alignment):
+            if torch.any(seqused_work % alignment):
                 raise ValueError(
                     f"doc_zigzag ratio={self.ratio} requires document lengths divisible by {alignment}; "
                     "set dataloader.per_doc_alignment to 2 * CP * max(compress_ratio)."
                 )
-        token_ids = permutation.reshape(cp_size, width)
-        query_cu = self.q.cu_seqlens // num_chunks
-        head = DocumentRanges.build(token_ids, query_cu)
-        tail = DocumentRanges.build(token_ids, query_cu + width // 2) if zigzag else None
-        head_window = head.window(self.cu_seqlens, window_size)
-        tail_window = None if tail is None else tail.window(self.cu_seqlens, window_size)
+
+        can_local_pool = self.ratio > 0 and not torch.any(seqused_work % (num_chunks * self.ratio))
+        cmp_gather_to_flat = None
+        cmp_gather_is_identity = False
+        if can_local_pool:
+            if self.ratio == 1:
+                perm_blocks = token_locations_work
+            else:
+                block_ids = perm_work.reshape(-1)[:: self.ratio] // self.ratio
+                perm_blocks = _invert_permutation(block_ids)
+            cmp_gather_is_identity = _is_identity_permutation_cpu(perm_blocks)
+            cmp_gather_to_flat = perm_blocks.to(out_dev, non_blocking=True)
+
         local = replace(self, position_k=self.position_k[:, cp_rank * width : (cp_rank + 1) * width])
-        head_entry = local._query_chunk(head.for_rank(cp_rank), head_window.for_rank(cp_rank))
-        if tail is None:
+        head_entry = local._query_chunk(head_rank, head_win_rank)
+        if tail_rank is None:
             local = head_entry
         else:
-            assert tail_window is not None
-            local = replace(
-                local, head=head_entry, tail=local._query_chunk(tail.for_rank(cp_rank), tail_window.for_rank(cp_rank))
-            )
+            if tail_win_rank is None:
+                raise RuntimeError("tail_win_rank must be initialized when zigzag is enabled.")
+            local = replace(local, head=head_entry, tail=local._query_chunk(tail_rank, tail_win_rank))
         return replace(
             local,
             xchg=CPExchanges(
-                cmp=FlattenMetadata.build(permutation, cp_size=cp_size, cp_rank=cp_rank),
+                cmp=cmp_plan,
                 # Both compressors in a block need the same data-dependent document count.
                 compressor_cu_seqlens=self._local_compressor_boundaries(width, cp_rank),
-                swa=WindowMetadata.build(
-                    permutation, self.cu_seqlens, head=head, tail=tail, window_size=window_size, cp_rank=cp_rank
-                ),
+                swa=swa_plan,
+                cmp_gather_to_flat=cmp_gather_to_flat,
+                local_position_k=local_position_k if can_local_pool else None,
+                cmp_gather_is_identity=cmp_gather_is_identity,
             ),
         )
 

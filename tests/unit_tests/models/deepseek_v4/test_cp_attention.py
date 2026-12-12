@@ -63,7 +63,7 @@ def _exchange(tensors: list[torch.Tensor], plans) -> list[torch.Tensor]:
     for rank, plan in enumerate(plans):
         ordered = tensors[rank][torch.argsort(plan.recv_index)]
         offset = 0
-        for peer, count in enumerate(t.numel() for t in plan.recv_per_peer):
+        for peer, count in enumerate(plan.recv_split_sizes()):
             sent[rank, peer] = ordered[offset : offset + count]
             offset += count
     outputs = []
@@ -79,7 +79,7 @@ def _restore(tensors: list[torch.Tensor], plans) -> list[torch.Tensor]:
     for rank, plan in enumerate(plans):
         ordered = tensors[rank] if plan.send_index is None else tensors[rank][plan.send_index]
         offset = 0
-        for peer, count in enumerate(t.numel() for t in plan.send_per_peer):
+        for peer, count in enumerate(plan.send_split_sizes()):
             sent[rank, peer] = ordered[offset : offset + count]
             offset += count
     return [
@@ -95,12 +95,12 @@ def test_the_plan_splits_the_slab_and_the_peers_agree(cp_size):
         # Every row of this rank's slab is addressed to exactly one peer.
         assert int(plan.recv_index.numel()) == slab
         assert sorted(plan.recv_index.tolist()) == list(range(slab))
-        assert sum(t.numel() for t in plan.send_per_peer) == slab
-        assert sum(t.numel() for t in plan.recv_per_peer) == slab
+        assert sum(plan.send_split_sizes()) == slab
+        assert sum(plan.recv_split_sizes()) == slab
     # What one rank sends is what its peer expects: the two sides of the same table.
     for sender in range(cp_size):
         for receiver in range(cp_size):
-            assert plans[sender].send_per_peer[receiver].numel() == plans[receiver].recv_per_peer[sender].numel()
+            assert plans[sender].send_split_sizes()[receiver] == plans[receiver].recv_split_sizes()[sender]
 
 
 @pytest.mark.parametrize("cp_size", [2, 4])
@@ -178,21 +178,21 @@ def test_the_movement_keeps_the_container_grid(monkeypatch):
     assert out.shape == tensor.shape
     # Split vectors describe this forward: input is sent, output is received.
     plan = plans[0]
-    counts = (tuple(t.numel() for t in plan.send_per_peer), tuple(t.numel() for t in plan.recv_per_peer))
+    counts = (tuple(plan.send_split_sizes()), tuple(plan.recv_split_sizes()))
     assert seen == [((slab, 3), counts[0], counts[1])]
 
 
 def test_exchange_split_sizes_are_marked_backed_dynamic():
     """All-to-all split sizes must stay backed: no unbacked annotation may leak."""
     cmp_plan = FlattenMetadata(
-        send_per_peer=(torch.zeros(0, dtype=torch.int64), torch.zeros(3, dtype=torch.int64)),
-        recv_per_peer=(torch.zeros(1, dtype=torch.int64),),
+        send_per_peer=(torch.zeros(2, dtype=torch.uint8), torch.zeros(5, dtype=torch.uint8)),
+        recv_per_peer=(torch.zeros(3, dtype=torch.uint8),),
         send_index=None,
         recv_index=torch.zeros(0, dtype=torch.int64),
     )
     swa_plan = WindowMetadata(
-        send_per_peer=(torch.zeros(2, dtype=torch.int64),),
-        recv_per_peer=(torch.zeros(0, dtype=torch.int64),),
+        send_per_peer=(torch.zeros(4, dtype=torch.uint8),),
+        recv_per_peer=(torch.zeros(2, dtype=torch.uint8),),
         send_index=torch.zeros(0, dtype=torch.int64),
         head_index=torch.zeros(0, dtype=torch.int64),
         tail_index=None,

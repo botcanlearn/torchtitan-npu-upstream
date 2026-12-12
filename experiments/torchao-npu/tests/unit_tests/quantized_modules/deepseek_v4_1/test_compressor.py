@@ -91,3 +91,46 @@ def test_quant_compressor_convert_restores_host_forward(cpu_custom_ops):
 
     assert torch.equal(main_kv, x * 5)
     assert torch.equal(latent, x * 2)
+
+
+def test_quant_compressor_hooks_post_rotate_before_cp_gather(monkeypatch, cpu_custom_ops):
+    class _CPCompressorHost(_CompressorHost):
+        def _post_rotate_main_kv(self, main_kv):
+            return main_kv
+
+        def forward(self, x, positions, cmp_k=None, *, attention_metadata=None):
+            del attention_metadata
+            if not self.is_source:
+                return cmp_k, None
+            latent = x * self.weight
+            local_kv = self._post_rotate_main_kv(latent + positions.unsqueeze(-1))
+            # Simulate CP=2 gather doubling sequence length after local quantization.
+            return torch.cat((local_kv, local_kv), dim=1), latent
+
+    module = _CPCompressorHost()
+    quantize_(module, DeepSeekV41QuantCompressorConfig(), filter_fn=lambda candidate, _: candidate is module)
+    quantize_(module, DeepSeekV41QuantCompressorConfig(), filter_fn=lambda candidate, _: candidate is module)
+    seen_rows = []
+
+    def encode(cache, rows, slots, **kwargs):
+        seen_rows.append(rows.shape[0])
+        cache[:, :16] = 0x21
+        cache[:, 16:20] = torch.tensor([[0.5, 2.0]], dtype=torch.bfloat16).view(torch.uint8)
+
+    monkeypatch.setattr(torch.ops.custom, "kv_compress_epilog_v2", SimpleNamespace(default=encode), raising=False)
+    x = torch.ones((1, 2, 32), dtype=torch.bfloat16)
+    pos = torch.tensor([[0, 2]], dtype=torch.bfloat16)
+    gathered_kv, _ = module(x, pos)
+    # Fake quantization must run on the local 2-row slice BEFORE the simulated CP=2 gather (4 rows).
+    assert seen_rows == [2]
+    assert gathered_kv.shape == (1, 4, 32)
+
+    quantize_(
+        module,
+        DeepSeekV41QuantCompressorConfig(step=QATStep.CONVERT),
+        filter_fn=lambda candidate, _: candidate is module,
+    )
+    seen_rows.clear()
+    gathered_after, _ = module(x, pos)
+    assert seen_rows == []
+    assert gathered_after.shape == (1, 4, 32)

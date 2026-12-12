@@ -56,6 +56,7 @@ from torchtitan.models.common.decoder import Decoder
 from torchtitan_npu.patches.torchtitan.distributed.context_parallel import build_load_balancer
 from torchtitan_npu.patches.torchtitan.models.common.attention_metadata import (
     AttentionMetadataMap,
+    attention_metadata_build_context_set,
     cp_shard_context_set,
     prepare_cp_metadata_map,
 )
@@ -260,12 +261,13 @@ def preprocess_inputs(
 
     positions = extra_kwargs.get("positions")
     if positions is not None:
-        attention_metadata = self._get_attention_metadata(
-            positions,
-            padding_mask=extra_kwargs.get("padding_mask"),
-            max_num_documents=max_num_documents,
-            max_context_length=max_context_length,
-        )
+        with attention_metadata_build_context_set(use_cpu_doc_boundaries=bool(parallel_dims.cp_enabled)):
+            attention_metadata = self._get_attention_metadata(
+                positions,
+                padding_mask=extra_kwargs.get("padding_mask"),
+                max_num_documents=max_num_documents,
+                max_context_length=max_context_length,
+            )
         if attention_metadata:
             extra_kwargs["attention_metadata"] = attention_metadata
         else:

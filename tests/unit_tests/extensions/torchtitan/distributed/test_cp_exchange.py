@@ -99,7 +99,7 @@ def _subgroup_worker(rank: int, rendezvous: str, intra: int) -> None:
         # The splits are the ones the production metadata build produced for this subgroup.
         assert local.xchg is not None
         plan = local.xchg.cmp
-        _compare(mesh, [t.numel() for t in plan.send_per_peer], [t.numel() for t in plan.recv_per_peer])
+        _compare(mesh, plan.send_split_sizes(), plan.recv_split_sizes())
     finally:
         dist.destroy_process_group()
 

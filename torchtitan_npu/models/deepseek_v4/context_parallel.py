@@ -5,12 +5,13 @@
 
 from dataclasses import dataclass
 from functools import cache
-from typing import Any
+from typing import Any, cast
 
 import spmd_types as spmd
 import torch
-from torch.distributed._functional_collectives import all_to_all_single
+from torch.distributed._functional_collectives import all_gather_single_autograd, all_to_all_single
 from torchtitan.config import derive
+from torchtitan.distributed.utils import get_spmd_backend
 from torchtitan.models.common.decoder_sharding import dense_activation_placement
 from torchtitan.protocols.model import ModelConfigConverter
 from torchtitan.protocols.module import Module
@@ -20,6 +21,22 @@ from torchtitan_npu.models.deepseek_v4.compressor import Compressor
 from torchtitan_npu.models.deepseek_v4.metadata import compressor_boundaries
 from torchtitan_npu.models.deepseek_v4_1.attention import Attention as Attention41
 from torchtitan_npu.models.deepseek_v4_1.compressor import Compressor as Compressor41
+from torchtitan_npu.models.deepseek_v4_1.indexer import Indexer as Indexer41
+
+
+def _gather_cp_replicated(x: torch.Tensor, group) -> torch.Tensor:
+    """Gather a CP-sharded [B, L_local, ...] tensor into a replicated [B, L_global, ...] tensor."""
+    if group is None or group.size() <= 1:
+        return x
+    if get_spmd_backend() == "spmd_types":
+        return spmd.redistribute(
+            x,
+            group.get_group(),
+            src=spmd.S(1),
+            dst=spmd.R,
+            backward_options={"op_dtype": x.dtype},
+        )
+    return all_gather_single_autograd(x.contiguous(), gather_dim=1, group=group)
 
 
 def _query_half(tensor, part):
@@ -42,11 +59,11 @@ class CPAttention(_CPKernel):
 
     def _exchange_window(self, win_k, metadata):
         local = win_k.squeeze(0)
-        # Split sizes are backed (per-peer numel()), not unbacked .tolist() counts.
+        # Split sizes are backed (size(0) - _SPLIT_SIZE_BIAS carriers), not unbacked .tolist() counts.
         received = all_to_all_single(
             local.index_select(0, metadata.send_index),
-            output_split_sizes=[t.numel() for t in metadata.recv_per_peer],
-            input_split_sizes=[t.numel() for t in metadata.send_per_peer],
+            output_split_sizes=metadata.recv_split_sizes(),
+            input_split_sizes=metadata.send_split_sizes(),
             group=self.group,
         )
         available = torch.cat((local, received))
@@ -154,8 +171,8 @@ class ContextParallelCompressorMixin:
             tokens = tokens.index_select(0, metadata.send_index)
         received = all_to_all_single(
             tokens,
-            output_split_sizes=[t.numel() for t in metadata.recv_per_peer],
-            input_split_sizes=[t.numel() for t in metadata.send_per_peer],
+            output_split_sizes=metadata.recv_split_sizes(),
+            input_split_sizes=metadata.send_split_sizes(),
             group=self.group,
         )
         return received.index_select(0, metadata.recv_index).unsqueeze(0)
@@ -225,11 +242,73 @@ class ContextParallelCompressor41(ContextParallelCompressorMixin, Compressor41):
         pass
 
     def forward(self, x_BLD, positions_BL, cmp_k=None, *, attention_metadata=None):
-        if self.is_source and attention_metadata is not None:
-            x_BLD = self._restore_flat_input(
-                x_BLD, None if attention_metadata.xchg is None else attention_metadata.xchg.cmp
+        if not self.is_source or attention_metadata is None:
+            return super().forward(x_BLD, positions_BL, cmp_k, attention_metadata=attention_metadata)
+        xchg = attention_metadata.xchg
+        if self.group is not None and self.group.size() > 1 and xchg is not None:
+            if xchg.local_position_k is not None:
+                local_pos = xchg.local_position_k
+                if spmd.is_type_checking() and not spmd.has_local_type(local_pos):
+                    spmd.assert_type(local_pos, cast("Any", spmd.get_local_type(x_BLD)))
+                cmp_k_local, latent_local = super().forward(
+                    x_BLD, local_pos, cmp_k, attention_metadata=attention_metadata
+                )
+                if cmp_k_local is None:
+                    raise RuntimeError("Compressor41 source layer must produce cmp_k.")
+                cmp_k_gathered = _gather_cp_replicated(cmp_k_local, self.group)
+                # Under eager execution, skip the identity reorder completely so single-document
+                # doc_chunk reuses the gather buffer directly (0 extra bytes). Under torch.compile,
+                # keep the graph structure uniform across single-doc and multi-doc batches to avoid
+                # adding recompilations when document counts alternate.
+                if not torch.compiler.is_compiling() and xchg.cmp_gather_is_identity:
+                    return cmp_k_gathered, latent_local
+                perm = xchg.cmp_gather_to_flat
+                if perm is None:
+                    return cmp_k_gathered, latent_local
+                if spmd.is_type_checking() and not spmd.has_local_type(perm):
+                    spmd.assert_type(perm, cast("Any", spmd.get_local_type(cmp_k_gathered)))
+                return cmp_k_gathered.index_select(1, perm), latent_local
+            x_BLD = self._restore_flat_input(x_BLD, xchg.cmp)
+            cmp_k_local, latent_local = super().forward(
+                x_BLD, positions_BL, cmp_k, attention_metadata=attention_metadata
             )
+            if cmp_k_local is None:
+                raise RuntimeError("Compressor41 source layer must produce cmp_k.")
+            return _gather_cp_replicated(cmp_k_local, self.group), latent_local
         return super().forward(x_BLD, positions_BL, cmp_k, attention_metadata=attention_metadata)
+
+
+class ContextParallelIndexer41(Indexer41):
+    @dataclass(kw_only=True, slots=True)
+    class Config(Indexer41.Config):
+        pass
+
+    group = None
+
+    def parallelize(self, parallel_dims):
+        self.group = parallel_dims.get_optional_mesh("cp")
+        super().parallelize(parallel_dims)
+
+    def _project_index_keys(self, latent, positions, attention_metadata):
+        xchg = getattr(attention_metadata, "xchg", None)
+        if self.group is None or self.group.size() <= 1 or xchg is None:
+            return super()._project_index_keys(latent, positions, attention_metadata)
+        can_local_pool = xchg.local_position_k is not None
+        key_positions = positions if can_local_pool else attention_metadata.position_k
+        projected = self.k_norm(self.wk(latent))
+        idx_k_local = self.rope(
+            projected.unsqueeze(2),
+            positions=key_positions[..., :: self.compress_ratio],
+        ).squeeze(2)
+        idx_k_flat = _gather_cp_replicated(idx_k_local, self.group)
+        if not can_local_pool or (not torch.compiler.is_compiling() and xchg.cmp_gather_is_identity):
+            return idx_k_flat
+        fast_perm = xchg.cmp_gather_to_flat
+        if fast_perm is not None:
+            if spmd.is_type_checking() and not spmd.has_local_type(fast_perm):
+                spmd.assert_type(fast_perm, cast("Any", spmd.get_local_type(idx_k_flat)))
+            idx_k_flat = idx_k_flat.index_select(1, fast_perm)
+        return idx_k_flat
 
 
 @cache
@@ -262,6 +341,12 @@ class ContextParallelConverter(ModelConfigConverter):
             if isinstance(attention, Attention41.Config) and not isinstance(
                 attention, ContextParallelAttention41.Config
             ):
+                indexer_cfg = attention.indexer
+                if indexer_cfg is not None:
+                    indexer_cfg = derive(
+                        indexer_cfg,
+                        _cp_compressor_type(type(indexer_cfg)._owner, ContextParallelIndexer41).Config,
+                    )
                 layer.attention = derive(
                     attention,
                     ContextParallelAttention41.Config,
@@ -269,6 +354,7 @@ class ContextParallelConverter(ModelConfigConverter):
                         attention.compressor,
                         _cp_compressor_type(type(attention.compressor)._owner, ContextParallelCompressor41).Config,
                     ),
+                    indexer=indexer_cfg,
                 )
             elif isinstance(attention, Attention.Config) and not isinstance(attention, ContextParallelAttention.Config):
                 layer.attention = derive(attention, ContextParallelAttention.Config)
@@ -279,17 +365,32 @@ class ContextParallelConverter(ModelConfigConverter):
                             compressor,
                             _cp_compressor_type(type(compressor)._owner, ContextParallelCompressor).Config,
                         )
-            # Only the CP consumers redistribute these keys to the whole row, so the converter
-            # owns the override and copies the map: the sharding config shares it with its source
-            # placements.
+            # For V4.1, source layers gather cmp_k/idx_k once to cp=R and reusing/reindex layers
+            # consume the already-replicated tensors with zero redistribution. Trade-off: forward
+            # activations and backward gradient buffers (dcmp_k/didx_k) stay replicated at full
+            # sequence length from each source through its last consumer (multi-GiB per ratio=1
+            # source group at 512K/1M with CP=64/128), so ultra-long-sequence recipes should
+            # monitor peak HBM accordingly. For V4, keep per-site dst redistribution untouched.
             row = dense_activation_placement(tp=spmd.R, cp=spmd.R)
+            is_v41 = isinstance(layer.attention, ContextParallelAttention41.Config)
             attention_sharding = layer.attention.inner_attention.sharding_config
-            attention_sharding.in_dst_shardings = {
-                **(attention_sharding.in_dst_shardings or {}),
-                "cmp_k": row,
-            }
+            if attention_sharding is not None:
+                if is_v41:
+                    attention_sharding.in_src_shardings = {
+                        **(attention_sharding.in_src_shardings or {}),
+                        "cmp_k": row,
+                    }
+                attention_sharding.in_dst_shardings = {
+                    **(attention_sharding.in_dst_shardings or {}),
+                    "cmp_k": row,
+                }
             indexer = layer.attention.indexer
             if indexer is not None and indexer.inner_indexer.sharding_config is not None:
                 index_sharding = indexer.inner_indexer.sharding_config
+                if is_v41:
+                    index_sharding.in_src_shardings = {
+                        **(index_sharding.in_src_shardings or {}),
+                        "idx_k_BNDi": row,
+                    }
                 index_sharding.in_dst_shardings = {**(index_sharding.in_dst_shardings or {}), "idx_k_BNDi": row}
         return model_config

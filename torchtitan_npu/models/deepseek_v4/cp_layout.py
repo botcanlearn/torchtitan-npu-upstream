@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import pairwise
 
 import torch
 
@@ -81,11 +82,13 @@ class PerDocCPLoadBalancer(ContextParallelLoadBalancer):
         self.cp_size = cp_size
         self.seq_len = seq_len
 
-    def _document_chunks(self, chunks: int) -> list[torch.Tensor]:
+    def _document_chunks(self, chunks: int, *, device: torch.device | None = None) -> list[torch.Tensor]:
         """Each document as a ``(chunks, L_d // chunks)`` block of global token indices."""
+        target = self.cu_seqlens.device if device is None else device
+        cu_list = self.cu_seqlens.detach().to("cpu").tolist()
         return [
-            torch.arange(start, end, device=self.cu_seqlens.device, dtype=torch.int64).view(chunks, -1)
-            for start, end in zip(self.cu_seqlens[:-1].tolist(), self.cu_seqlens[1:].tolist(), strict=True)
+            torch.arange(start, end, device=target, dtype=torch.int64).view(chunks, -1)
+            for start, end in pairwise(cu_list)
         ]
 
     def generate_permutation(self) -> torch.Tensor:
@@ -102,6 +105,10 @@ class DocChunkCPLoadBalancer(PerDocCPLoadBalancer):
 
     def generate_permutation(self) -> torch.Tensor:
         """The row's global token order under the doc-chunk layout (``[1, seq_len]``, ``int64``)."""
+        dev = self.cu_seqlens.device
+        if dev.type != "cpu" and not torch.compiler.is_compiling():
+            perm_cpu = torch.cat(self._document_chunks(self.cp_size, device=torch.device("cpu")), dim=1).reshape(1, -1)
+            return perm_cpu.to(dev, non_blocking=True)
         return torch.cat(self._document_chunks(self.cp_size), dim=1).reshape(-1).unsqueeze(0)
 
 
@@ -120,6 +127,12 @@ class DocZigZagCPLoadBalancer(PerDocCPLoadBalancer):
                 "doc_zigzag requires each document length to be divisible by 2 * CP; "
                 "set dataloader.per_doc_alignment to 2 * CP * max(compress_ratio)."
             )
+        dev = self.cu_seqlens.device
+        cp_size = self.cp_size
+        if dev.type != "cpu" and not torch.compiler.is_compiling():
+            chunks = torch.cat(self._document_chunks(num_chunks, device=torch.device("cpu")), dim=1)
+            perm_cpu = torch.stack((chunks[:cp_size], chunks[cp_size:].flip(0)), dim=1).reshape(1, -1)
+            return perm_cpu.to(dev, non_blocking=True)
         chunks = torch.cat(self._document_chunks(num_chunks), dim=1)
         return torch.stack((chunks[: self.cp_size], chunks[self.cp_size :].flip(0)), dim=1).reshape(1, -1)
 

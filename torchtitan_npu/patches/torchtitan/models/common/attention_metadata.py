@@ -58,7 +58,7 @@ ported onto this seam:
 from collections.abc import Hashable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
@@ -154,6 +154,49 @@ _CP_SHARD_CONTEXT: ContextVar[CPShardContext | None] = ContextVar(
 )
 
 
+@dataclass(slots=True)
+class AttentionMetadataBuildContext:
+    """Per-microbatch context shared across ratio entries in ``Decoder._get_attention_metadata``."""
+
+    use_cpu_doc_boundaries: bool = False
+    doc_boundaries_cache: dict[
+        tuple[int, int, tuple[int, ...], torch.dtype, torch.device],
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    ] = field(default_factory=dict)
+
+
+_ATTENTION_METADATA_BUILD_CONTEXT: ContextVar[AttentionMetadataBuildContext | None] = ContextVar(
+    "torchtitan_npu_attention_metadata_build_context",
+    default=None,
+)
+_CP_EXCHANGE_CACHE: ContextVar[dict[Any, Any] | None] = ContextVar(
+    "torchtitan_npu_cp_exchange_cache",
+    default=None,
+)
+
+
+def attention_metadata_build_context() -> AttentionMetadataBuildContext | None:
+    """Return the active per-microbatch metadata build context, if any."""
+    return _ATTENTION_METADATA_BUILD_CONTEXT.get()
+
+
+@contextmanager
+def attention_metadata_build_context_set(*, use_cpu_doc_boundaries: bool):
+    """Publish a fresh per-microbatch build context and drop its cache on exit."""
+    ctx = AttentionMetadataBuildContext(use_cpu_doc_boundaries=use_cpu_doc_boundaries)
+    token = _ATTENTION_METADATA_BUILD_CONTEXT.set(ctx)
+    try:
+        yield ctx
+    finally:
+        ctx.doc_boundaries_cache.clear()
+        _ATTENTION_METADATA_BUILD_CONTEXT.reset(token)
+
+
+def cp_exchange_cache() -> dict[Any, Any] | None:
+    """Per-microbatch scratch cache shared across ratio entries in prepare_cp_metadata_map."""
+    return _CP_EXCHANGE_CACHE.get()
+
+
 def cp_shard_context() -> CPShardContext:
     """The context ``Decoder._cp_shard`` published for this transform."""
     context = _CP_SHARD_CONTEXT.get()
@@ -193,11 +236,15 @@ def prepare_cp_metadata_map(
     version has no ambient parallelism context, so the mesh comes from
     :func:`cp_shard_context`, which ``Decoder._cp_shard`` publishes around this call.
     """
-    prepared: dict[Hashable, Any] = {}
-    for key, metadata in attention_metadata.items():
-        hook = getattr(type(metadata), "prepare_cp_metadata", None)
-        prepared[key] = metadata if hook is None else hook(metadata, permutation=permutation)
-    return prepared
+    token = _CP_EXCHANGE_CACHE.set({})
+    try:
+        prepared: dict[Hashable, Any] = {}
+        for key, metadata in attention_metadata.items():
+            hook = getattr(type(metadata), "prepare_cp_metadata", None)
+            prepared[key] = metadata if hook is None else hook(metadata, permutation=permutation)
+        return prepared
+    finally:
+        _CP_EXCHANGE_CACHE.reset(token)
 
 
 def apply() -> None:

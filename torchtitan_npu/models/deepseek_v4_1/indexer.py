@@ -416,6 +416,21 @@ class Indexer(Module):
             self.wk = config.wk.build()
             self.k_norm = config.k_norm.build()
 
+    def _project_index_keys(
+        self,
+        latent: torch.Tensor,
+        positions: torch.Tensor,
+        attention_metadata: DeepSeekV41Metadata,
+    ) -> torch.Tensor:
+        del positions
+        projected = self.k_norm(self.wk(latent))
+        # One rank-2 head; RoPE rotates rank-3 [B, N, 1, H], at the key stream's own pooled
+        # positions -- the entry's, one per compression block.
+        return self.rope(
+            projected.unsqueeze(2),
+            positions=attention_metadata.position_k[..., :: self.compress_ratio],  # pyrefly: ignore [missing-attribute]
+        ).squeeze(2)
+
     def forward(
         self,
         x: torch.Tensor,
@@ -478,15 +493,7 @@ class Indexer(Module):
         # rescores the keys a preceding Full Mode layer produced.
         if self.mode is FULL:
             assert latent is not None, "A Full Mode indexer projects its keys from the compressor latent."
-            projected = self.k_norm(self.wk(latent))
-            # One rank-2 head; RoPE rotates rank-3 [B, N, 1, H], at the key stream's own pooled
-            # positions -- the entry's, one per compression block.
-            idx_k = self.rope(
-                projected.unsqueeze(2),
-                positions=attention_metadata.position_k[
-                    ..., :: self.compress_ratio
-                ],  # pyrefly: ignore [missing-attribute]
-            ).squeeze(2)
+            idx_k = self._project_index_keys(latent, positions, attention_metadata)
         else:
             assert idx_k is not None, (
                 "A Reindex Mode indexer rescores the shared index keys, which no preceding Full Mode layer produced."
